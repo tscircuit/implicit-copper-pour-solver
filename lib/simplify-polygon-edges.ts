@@ -1,7 +1,10 @@
 import type { Point } from "circuit-json"
 import {
   distance,
+  doBoundsOverlap,
   doSegmentsIntersect,
+  getBoundsFromPoints,
+  isPointInsidePolygon,
   onSegment,
   pointToSegmentDistance,
 } from "@tscircuit/math-utils"
@@ -101,6 +104,19 @@ const simplifyOpenPath = (points: Point[], tolerance: number): Point[] => {
 }
 
 const isSimplePolygon = (points: Point[]): boolean => {
+  for (let index = 0; index < points.length; index++) {
+    const previous = points[(index + points.length - 1) % points.length]!
+    const current = points[index]!
+    const next = points[(index + 1) % points.length]!
+    if (pointsEqual(current, next)) return false
+    if (Math.abs(crossProduct(previous, current, next)) <= 1e-9) {
+      const dot =
+        (previous.x - current.x) * (next.x - current.x) +
+        (previous.y - current.y) * (next.y - current.y)
+      if (dot > 0) return false
+    }
+  }
+
   for (let firstIndex = 0; firstIndex < points.length; firstIndex++) {
     const firstEndIndex = (firstIndex + 1) % points.length
     for (
@@ -212,7 +228,7 @@ export const simplifyPolygonEdges = (
   tolerance: number,
 ): Point[] => {
   const points = normalizePolygon(polygon)
-  if (points.length < 4 || tolerance <= 0) return points
+  if (points.length < 4 || !(tolerance > 0)) return points
 
   const closedPath = [...points, points[0]!]
   const simplified = simplifyOpenPath(closedPath, tolerance)
@@ -265,7 +281,12 @@ interface ChainReference {
 
 type PolygonTopology =
   | { original: Point[]; mode: "fixed" }
-  | { original: Point[]; mode: "standalone"; simplified: Point[] }
+  | {
+      original: Point[]
+      mode: "standalone"
+      simplified: Point[]
+      disabled: boolean
+    }
   | { original: Point[]; mode: "chains"; chains: ChainReference[] }
 
 const getBoundaryLabels = (polygons: Point[][]): string[][] => {
@@ -351,6 +372,108 @@ const buildPolygonFromChains = (
   return points
 }
 
+const EPSILON = 1e-9
+
+const segmentsProperlyCross = (
+  a1: Point,
+  a2: Point,
+  b1: Point,
+  b2: Point,
+): boolean => {
+  const c1 = crossProduct(a1, a2, b1)
+  const c2 = crossProduct(a1, a2, b2)
+  const c3 = crossProduct(b1, b2, a1)
+  const c4 = crossProduct(b1, b2, a2)
+  return (
+    ((c1 > EPSILON && c2 < -EPSILON) || (c1 < -EPSILON && c2 > EPSILON)) &&
+    ((c3 > EPSILON && c4 < -EPSILON) || (c3 < -EPSILON && c4 > EPSILON))
+  )
+}
+
+const isPointStrictlyInsidePolygon = (
+  point: Point,
+  polygon: Point[],
+): boolean => {
+  if (!isPointInsidePolygon(point, polygon)) return false
+  for (let index = 0; index < polygon.length; index++) {
+    const start = polygon[index]!
+    const end = polygon[(index + 1) % polygon.length]!
+    if (pointToSegmentDistance(point, start, end) <= EPSILON) return false
+  }
+  return true
+}
+
+const doCollinearEdgesOverlapSameSide = (
+  a1: Point,
+  a2: Point,
+  aSign: number,
+  b1: Point,
+  b2: Point,
+  bSign: number,
+): boolean => {
+  if (
+    Math.abs(crossProduct(a1, a2, b1)) > EPSILON ||
+    Math.abs(crossProduct(a1, a2, b2)) > EPSILON
+  ) {
+    return false
+  }
+  const adx = (a2.x - a1.x) * aSign
+  const ady = (a2.y - a1.y) * aSign
+  const bdx = (b2.x - b1.x) * bSign
+  const bdy = (b2.y - b1.y) * bSign
+  if (adx * bdx + ady * bdy <= EPSILON) return false
+
+  const useX = Math.abs(a2.x - a1.x) >= Math.abs(a2.y - a1.y)
+  const aMin = useX ? Math.min(a1.x, a2.x) : Math.min(a1.y, a2.y)
+  const aMax = useX ? Math.max(a1.x, a2.x) : Math.max(a1.y, a2.y)
+  const bMin = useX ? Math.min(b1.x, b2.x) : Math.min(b1.y, b2.y)
+  const bMax = useX ? Math.max(b1.x, b2.x) : Math.max(b1.y, b2.y)
+  return Math.min(aMax, bMax) - Math.max(aMin, bMin) > EPSILON
+}
+
+const polygonsOverlapInterior = (a: Point[], b: Point[]): boolean => {
+  if (a.length < 3 || b.length < 3) return false
+  const aSign = Math.sign(getSignedArea(a))
+  const bSign = Math.sign(getSignedArea(b))
+  if (aSign === 0 || bSign === 0) return false
+
+  for (let i = 0; i < a.length; i++) {
+    const a1 = a[i]!
+    const a2 = a[(i + 1) % a.length]!
+    for (let j = 0; j < b.length; j++) {
+      const b1 = b[j]!
+      const b2 = b[(j + 1) % b.length]!
+      if (
+        segmentsProperlyCross(a1, a2, b1, b2) ||
+        doCollinearEdgesOverlapSameSide(a1, a2, aSign, b1, b2, bSign)
+      ) {
+        return true
+      }
+    }
+    const midA = { x: (a1.x + a2.x) / 2, y: (a1.y + a2.y) / 2 }
+    if (
+      isPointStrictlyInsidePolygon(a1, b) ||
+      isPointStrictlyInsidePolygon(midA, b)
+    ) {
+      return true
+    }
+  }
+
+  for (let j = 0; j < b.length; j++) {
+    const b1 = b[j]!
+    const b2 = b[(j + 1) % b.length]!
+    const midB = { x: (b1.x + b2.x) / 2, y: (b1.y + b2.y) / 2 }
+    if (
+      isPointStrictlyInsidePolygon(b1, a) ||
+      isPointStrictlyInsidePolygon(midB, a)
+    ) {
+      return true
+    }
+  }
+
+  return false
+}
+
 /**
  * Simplify a set of polygons while preserving their shared boundary topology.
  *
@@ -364,13 +487,13 @@ export const simplifyPolygonSetEdges = (
   tolerance: number,
 ): Point[][] => {
   const initiallyNormalizedPolygons = polygons.map(normalizePolygon)
+  if (!(tolerance > 0) || initiallyNormalizedPolygons.length === 0) {
+    return initiallyNormalizedPolygons
+  }
   const allVertices = initiallyNormalizedPolygons.flat()
   const normalizedPolygons = initiallyNormalizedPolygons.map((polygon) =>
     splitEdgesAtVertices(polygon, allVertices),
   )
-  if (tolerance <= 0 || normalizedPolygons.length === 0) {
-    return normalizedPolygons
-  }
 
   const labels = getBoundaryLabels(normalizedPolygons)
   const arcs = new Map<string, Arc>()
@@ -400,6 +523,7 @@ export const simplifyPolygonSetEdges = (
           original: polygon,
           mode: "standalone",
           simplified: simplifyPolygonEdges(polygon, tolerance),
+          disabled: false,
         })
       }
       continue
@@ -441,39 +565,127 @@ export const simplifyPolygonSetEdges = (
     topologies.push({ original: polygon, mode: "chains", chains })
   }
 
+  const originalBounds = normalizedPolygons.map((polygon) =>
+    getBoundsFromPoints(polygon),
+  )
+  const originallyOverlappingPairs = new Set<string>()
+  for (let i = 0; i < normalizedPolygons.length; i++) {
+    const boundsA = originalBounds[i]
+    if (!boundsA) continue
+    for (let j = i + 1; j < normalizedPolygons.length; j++) {
+      const boundsB = originalBounds[j]
+      if (!boundsB || !doBoundsOverlap(boundsA, boundsB)) continue
+      if (
+        polygonsOverlapInterior(normalizedPolygons[i]!, normalizedPolygons[j]!)
+      ) {
+        originallyOverlappingPairs.add(`${i}:${j}`)
+      }
+    }
+  }
+
   // Validate whole polygons after composing their arcs. If an arc creates an
-  // invalid polygon, disable it globally so its neighboring polygon also uses
-  // the original shared geometry instead of reopening a crack.
+  // invalid polygon or causes previously non-overlapping polygons to overlap,
+  // disable it globally so neighboring polygons also use the original shared
+  // geometry instead of reopening a crack.
   let candidates = normalizedPolygons
-  for (let pass = 0; pass <= arcs.size; pass++) {
+  const maxPasses = arcs.size + topologies.length + 1
+  for (let pass = 0; pass <= maxPasses; pass++) {
     candidates = topologies.map((topology) => {
       if (topology.mode === "fixed") return topology.original
-      if (topology.mode === "standalone") return topology.simplified
+      if (topology.mode === "standalone") {
+        return topology.disabled ? topology.original : topology.simplified
+      }
       return buildPolygonFromChains(topology, arcs)
     })
 
-    const invalidPolygonIndices = candidates.flatMap((candidate, index) =>
-      isValidSimplification(topologies[index]!.original, candidate)
-        ? []
-        : [index],
-    )
-    if (invalidPolygonIndices.length === 0) return candidates
+    const selfInvalidIndices = new Set<number>()
+    for (let index = 0; index < candidates.length; index++) {
+      if (
+        !isValidSimplification(topologies[index]!.original, candidates[index]!)
+      ) {
+        selfInvalidIndices.add(index)
+      }
+    }
 
-    let disabledAnArc = false
-    for (const polygonIndex of invalidPolygonIndices) {
+    const overlapInvalidIndices = new Set<number>()
+    const candidateBounds = candidates.map((candidate) =>
+      getBoundsFromPoints(candidate),
+    )
+    for (let i = 0; i < candidates.length; i++) {
+      const boundsA = candidateBounds[i]
+      if (!boundsA) continue
+      for (let j = i + 1; j < candidates.length; j++) {
+        if (originallyOverlappingPairs.has(`${i}:${j}`)) continue
+        const boundsB = candidateBounds[j]
+        if (!boundsB || !doBoundsOverlap(boundsA, boundsB)) continue
+        if (polygonsOverlapInterior(candidates[i]!, candidates[j]!)) {
+          overlapInvalidIndices.add(i)
+          overlapInvalidIndices.add(j)
+        }
+      }
+    }
+
+    if (selfInvalidIndices.size === 0 && overlapInvalidIndices.size === 0) {
+      return candidates
+    }
+
+    let disabledSomething = false
+    for (const polygonIndex of selfInvalidIndices) {
       const topology = topologies[polygonIndex]!
+      if (topology.mode === "standalone" && !topology.disabled) {
+        topology.disabled = true
+        disabledSomething = true
+        continue
+      }
       if (topology.mode !== "chains") continue
       for (const chain of topology.chains) {
         const arc = arcs.get(chain.arcKey)!
         if (!arc.disabled) {
           arc.disabled = true
-          disabledAnArc = true
+          disabledSomething = true
         }
       }
     }
-    if (!disabledAnArc) {
+
+    if (!disabledSomething && overlapInvalidIndices.size > 0) {
+      // First revert standalone simplifications and exposed outer arcs involved
+      // in an overlap so shared boundaries stay smoothed whenever possible.
+      for (const polygonIndex of overlapInvalidIndices) {
+        const topology = topologies[polygonIndex]!
+        if (topology.mode === "standalone" && !topology.disabled) {
+          topology.disabled = true
+          disabledSomething = true
+          continue
+        }
+        if (topology.mode !== "chains") continue
+        for (const chain of topology.chains) {
+          if (!chain.arcKey.startsWith("outer:")) continue
+          const arc = arcs.get(chain.arcKey)!
+          if (!arc.disabled) {
+            arc.disabled = true
+            disabledSomething = true
+          }
+        }
+      }
+    }
+
+    if (!disabledSomething && overlapInvalidIndices.size > 0) {
+      for (const polygonIndex of overlapInvalidIndices) {
+        const topology = topologies[polygonIndex]!
+        if (topology.mode !== "chains") continue
+        for (const chain of topology.chains) {
+          const arc = arcs.get(chain.arcKey)!
+          if (!arc.disabled) {
+            arc.disabled = true
+            disabledSomething = true
+          }
+        }
+      }
+    }
+
+    if (!disabledSomething) {
       return candidates.map((candidate, index) =>
-        invalidPolygonIndices.includes(index)
+        selfInvalidIndices.has(index) || overlapInvalidIndices.has(index)
           ? topologies[index]!.original
           : candidate,
       )

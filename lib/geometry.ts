@@ -123,6 +123,7 @@ export const getClosestPointOnPrimitive = (
   }
 
   if (primitive.kind === "polygon") {
+    if (primitive.points.length === 0) return point
     let closestPoint = primitive.points[0]!
     let bestDistance = Number.POSITIVE_INFINITY
     for (let index = 0; index < primitive.points.length; index++) {

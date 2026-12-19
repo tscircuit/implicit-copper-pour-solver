@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { isPointInsidePolygon } from "@tscircuit/math-utils"
+import { getClosestPointOnPrimitive } from "../lib/geometry"
 import {
   simplifyPolygonEdges,
   simplifyPolygonSetEdges,
@@ -112,5 +114,136 @@ describe("simplifyPolygonEdges", () => {
       ),
     ).toBe(true)
     expect(getPolygonArea(left!) + getPolygonArea(right!)).toBe(16)
+  })
+
+  test("prevents simplified standalone polygons from overlapping nearby polygons", () => {
+    const stairPolygon = [
+      { x: 0, y: 0 },
+      { x: 4, y: 0 },
+      { x: 4, y: 1 },
+      { x: 3, y: 1 },
+      { x: 3, y: 2 },
+      { x: 2, y: 2 },
+      { x: 2, y: 3 },
+      { x: 1, y: 3 },
+      { x: 1, y: 4 },
+      { x: 0, y: 4 },
+    ]
+    const nearbySquare = [
+      { x: 2.2, y: 2.2 },
+      { x: 4, y: 2.2 },
+      { x: 4, y: 4 },
+      { x: 2.2, y: 4 },
+    ]
+
+    const [simplifiedStair, simplifiedSquare] = simplifyPolygonSetEdges(
+      [stairPolygon, nearbySquare],
+      1,
+    )
+
+    expect(isPointInsidePolygon({ x: 2.2, y: 2.2 }, simplifiedStair!)).toBe(
+      false,
+    )
+    expect(simplifiedStair).toEqual(stairPolygon)
+    expect(simplifiedSquare).toEqual(nearbySquare)
+  })
+
+  test("reverts an overlapping outer arc while keeping shared boundaries smooth", () => {
+    const leftRegion = [
+      { x: 0, y: 0 },
+      { x: 2, y: 0 },
+      { x: 2, y: 1 },
+      { x: 3, y: 1 },
+      { x: 3, y: 2 },
+      { x: 2, y: 2 },
+      { x: 2, y: 3 },
+      { x: 3, y: 3 },
+      { x: 3, y: 4 },
+      { x: 0, y: 4 },
+    ]
+    // Shares a staircase boundary with leftRegion and has an exposed staircase
+    // on the right that would cross into blockerSquare if simplified.
+    const middleRegion = [
+      { x: 2, y: 0 },
+      { x: 7, y: 0 },
+      { x: 7, y: 1 },
+      { x: 6, y: 1 },
+      { x: 6, y: 2 },
+      { x: 5, y: 2 },
+      { x: 5, y: 3 },
+      { x: 4, y: 3 },
+      { x: 4, y: 4 },
+      { x: 3, y: 4 },
+      { x: 3, y: 3 },
+      { x: 2, y: 3 },
+      { x: 2, y: 2 },
+      { x: 3, y: 2 },
+      { x: 3, y: 1 },
+      { x: 2, y: 1 },
+    ]
+    const blockerSquare = [
+      { x: 5.2, y: 2.2 },
+      { x: 7, y: 2.2 },
+      { x: 7, y: 4 },
+      { x: 5.2, y: 4 },
+    ]
+
+    const [left, middle, blocker] = simplifyPolygonSetEdges(
+      [leftRegion, middleRegion, blockerSquare],
+      1,
+    )
+
+    // Exposed right staircase must not cross into blockerSquare
+    expect(isPointInsidePolygon({ x: 5.2, y: 2.2 }, middle!)).toBe(false)
+    expect(blocker).toEqual(blockerSquare)
+
+    // Shared boundary between left and middle remains smoothed and watertight
+    const middleEdgeKeys = new Set(getEdges(middle!).map((edge) => edge.key))
+    const sharedEdges = getEdges(left!).filter((edge) =>
+      middleEdgeKeys.has(edge.key),
+    )
+    expect(
+      sharedEdges.some(
+        ({ start, end }) => start.x !== end.x && start.y !== end.y,
+      ),
+    ).toBe(true)
+  })
+
+  test("leaves polygons unchanged for NaN or zero tolerance without splitting T-junctions", () => {
+    const leftBox = [
+      { x: 0, y: 0 },
+      { x: 2, y: 0 },
+      { x: 2, y: 4 },
+      { x: 0, y: 4 },
+    ]
+    const rightTopBox = [
+      { x: 2, y: 2 },
+      { x: 4, y: 2 },
+      { x: 4, y: 4 },
+      { x: 2, y: 4 },
+    ]
+
+    expect(simplifyPolygonEdges(leftBox, Number.NaN)).toEqual(leftBox)
+    expect(simplifyPolygonSetEdges([leftBox, rightTopBox], 0)).toEqual([
+      leftBox,
+      rightTopBox,
+    ])
+    expect(simplifyPolygonSetEdges([leftBox, rightTopBox], Number.NaN)).toEqual(
+      [leftBox, rightTopBox],
+    )
+  })
+
+  test("getClosestPointOnPrimitive handles empty polygon primitives without returning undefined", () => {
+    const queryPoint = { x: 1, y: 2 }
+    const closest = getClosestPointOnPrimitive(
+      {
+        kind: "polygon",
+        netIndex: 0,
+        layers: ["top"],
+        points: [],
+      },
+      queryPoint,
+    )
+    expect(closest).toEqual(queryPoint)
   })
 })
